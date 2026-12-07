@@ -1,0 +1,55 @@
+# BEFORE: today's behavior. Nothing about the user is passed to Terraform, so
+# the AWS session is named "harness-session" and CloudTrail cannot say who ran it.
+pipeline:
+  name: Attribution Demo - Before
+  identifier: attribution_demo_before
+  orgIdentifier: <ORG_ID>
+  projectIdentifier: <PROJECT_ID>
+  tags: {}
+  variables:
+    - name: demo_role_arn
+      type: String
+      description: ARN output by terraform/bootstrap
+      required: true
+      value: <+input>
+  stages:
+    - stage:
+        name: Sample key lifecycle
+        identifier: sample_key_lifecycle
+        description: Create a tagged KMS key, then schedule it for deletion
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  type: TerraformApply
+                  name: Create sample key
+                  identifier: create_sample_key
+                  timeout: 10m
+                  spec:
+                    provisionerIdentifier: attribution_demo_before
+                    configuration:
+                      type: Inline
+                      spec:
+                        configFiles:
+                          store:
+                            type: Github
+                            spec:
+                              gitFetchType: Branch
+                              connectorRef: <GIT_CONNECTOR>
+                              repoName: <REPO_NAME>
+                              branch: main
+                              folderPath: terraform/demo
+                        environmentVariables:
+                          - name: TF_VAR_demo_role_arn
+                            value: <+pipeline.variables.demo_role_arn>
+                            type: String
+              - step:
+                  type: TerraformDestroy
+                  name: Schedule key deletion
+                  identifier: schedule_key_deletion
+                  timeout: 10m
+                  spec:
+                    provisionerIdentifier: attribution_demo_before
+                    configuration:
+                      type: InheritFromApply

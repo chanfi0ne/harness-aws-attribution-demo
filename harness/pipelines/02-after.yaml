@@ -1,0 +1,67 @@
+# AFTER: identical to 01-before.yaml except for three extra environment
+# variables on the Terraform Apply step. The AWS session is now named after the
+# Harness user, and the same value is set as the STS source identity.
+pipeline:
+  name: Attribution Demo - After
+  identifier: attribution_demo_after
+  orgIdentifier: <ORG_ID>
+  projectIdentifier: <PROJECT_ID>
+  tags: {}
+  variables:
+    - name: demo_role_arn
+      type: String
+      description: ARN output by terraform/bootstrap
+      required: true
+      value: <+input>
+  stages:
+    - stage:
+        name: Sample key lifecycle
+        identifier: sample_key_lifecycle
+        description: Create a tagged KMS key, then schedule it for deletion
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  type: TerraformApply
+                  name: Create sample key
+                  identifier: create_sample_key
+                  timeout: 10m
+                  spec:
+                    provisionerIdentifier: attribution_demo_after
+                    configuration:
+                      type: Inline
+                      spec:
+                        configFiles:
+                          store:
+                            type: Github
+                            spec:
+                              gitFetchType: Branch
+                              connectorRef: <GIT_CONNECTOR>
+                              repoName: <REPO_NAME>
+                              branch: main
+                              folderPath: terraform/demo
+                        environmentVariables:
+                          - name: TF_VAR_demo_role_arn
+                            value: <+pipeline.variables.demo_role_arn>
+                            type: String
+                          # --- the change starts here ---
+                          - name: TF_VAR_harness_user
+                            value: <+pipeline.triggeredBy.email>
+                            type: String
+                          - name: TF_VAR_set_source_identity
+                            value: "true"
+                            type: String
+                          - name: TF_VAR_harness_execution_id
+                            value: <+pipeline.executionId>
+                            type: String
+                          # --- the change ends here ---
+              - step:
+                  type: TerraformDestroy
+                  name: Schedule key deletion
+                  identifier: schedule_key_deletion
+                  timeout: 10m
+                  spec:
+                    provisionerIdentifier: attribution_demo_after
+                    configuration:
+                      type: InheritFromApply
