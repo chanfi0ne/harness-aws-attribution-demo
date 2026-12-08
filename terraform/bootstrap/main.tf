@@ -3,7 +3,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = ">= 5.0"
+      version = "~> 5.0"
     }
   }
 }
@@ -31,10 +31,10 @@ variable "demo_tag_value" {
   description = "Keys must carry Purpose=<this value> for the role to create, read or delete them."
   type        = string
   default     = "attribution-demo"
+
 }
 
-# Who may assume the role. SetSourceIdentity and TagSession are allowed but not
-# required, so the "before" pipeline (which sends neither) still works.
+# Source identity is optional so the same role supports both pipelines.
 data "aws_iam_policy_document" "trust" {
   statement {
     effect = "Allow"
@@ -45,7 +45,6 @@ data "aws_iam_policy_document" "trust" {
     actions = [
       "sts:AssumeRole",
       "sts:SetSourceIdentity",
-      "sts:TagSession",
     ]
   }
 }
@@ -64,13 +63,15 @@ data "aws_iam_policy_document" "kms_demo" {
     }
   }
 
-  # Read what Terraform needs to manage the key, demo keys only.
+  # Read/manage the policy as required by Terraform and KMS's safety check.
   statement {
-    sid    = "ReadDemoKeys"
+    sid    = "ManageDemoKeyMetadata"
     effect = "Allow"
     actions = [
       "kms:DescribeKey",
       "kms:GetKeyPolicy",
+      # Required by KMS's policy lockout safety check when creating a key.
+      "kms:PutKeyPolicy",
       "kms:GetKeyRotationStatus",
       "kms:ListResourceTags",
     ]

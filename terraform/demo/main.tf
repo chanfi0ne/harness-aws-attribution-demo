@@ -1,7 +1,7 @@
 provider "aws" {
   region = var.region
 
-  # This block is the whole change.
+  # The AWS provider, not the backend or Git connector, assumes the demo role.
   assume_role {
     role_arn        = var.demo_role_arn
     session_name    = var.harness_user
@@ -16,7 +16,7 @@ resource "aws_kms_key" "sample" {
   deletion_window_in_days = 30
 
   tags = {
-    Purpose            = "attribution-demo"
+    Purpose            = var.demo_tag_value
     HarnessExecutionId = var.harness_execution_id
   }
 }

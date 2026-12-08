@@ -3,11 +3,11 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = ">= 5.0"
+      version = "~> 5.0"
     }
   }
 
-  # No backend on purpose: the demo relies on Harness keeping state for the
-  # step's provisionerIdentifier. If Destroy cannot find the key, add an S3
-  # backend here.
+  # Demo only: Harness persists local state by provisionerIdentifier.
+  # Requires delegate 812xx+ with Skip state storage disabled.
+  # Use a remote backend for production.
 }

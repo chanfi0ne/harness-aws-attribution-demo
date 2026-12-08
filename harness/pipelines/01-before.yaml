@@ -1,5 +1,4 @@
-# BEFORE: today's behavior. Nothing about the user is passed to Terraform, so
-# the AWS session is named "harness-session" and CloudTrail cannot say who ran it.
+# BEFORE: explicit baseline, with no Harness principal in the AWS session.
 pipeline:
   name: Attribution Demo - Before
   identifier: attribution_demo_before
@@ -12,6 +11,10 @@ pipeline:
       description: ARN output by terraform/bootstrap
       required: true
       value: <+input>
+    - name: region
+      type: String
+      required: true
+      value: us-east-1
   stages:
     - stage:
         name: Sample key lifecycle
@@ -27,6 +30,8 @@ pipeline:
                   identifier: create_sample_key
                   timeout: 10m
                   spec:
+                    delegateSelectors:
+                      - <DELEGATE_SELECTOR>
                     provisionerIdentifier: attribution_demo_before
                     configuration:
                       type: Inline
@@ -44,12 +49,52 @@ pipeline:
                           - name: TF_VAR_demo_role_arn
                             value: <+pipeline.variables.demo_role_arn>
                             type: String
+                          - name: TF_VAR_region
+                            value: <+pipeline.variables.region>
+                            type: String
+                          - name: TF_VAR_harness_user
+                            value: harness-session
+                            type: String
+                          - name: TF_VAR_set_source_identity
+                            value: "false"
+                            type: String
+                          - name: TF_VAR_harness_execution_id
+                            value: <+pipeline.executionId>
+                            type: String
               - step:
                   type: TerraformDestroy
                   name: Schedule key deletion
                   identifier: schedule_key_deletion
                   timeout: 10m
                   spec:
+                    delegateSelectors:
+                      - <DELEGATE_SELECTOR>
                     provisionerIdentifier: attribution_demo_before
                     configuration:
-                      type: InheritFromApply
+                      type: Inline
+                      spec:
+                        configFiles:
+                          store:
+                            type: Github
+                            spec:
+                              gitFetchType: Branch
+                              connectorRef: <GIT_CONNECTOR>
+                              repoName: <REPO_NAME>
+                              branch: main
+                              folderPath: terraform/demo
+                        environmentVariables:
+                          - name: TF_VAR_demo_role_arn
+                            value: <+pipeline.variables.demo_role_arn>
+                            type: String
+                          - name: TF_VAR_region
+                            value: <+pipeline.variables.region>
+                            type: String
+                          - name: TF_VAR_harness_user
+                            value: harness-session
+                            type: String
+                          - name: TF_VAR_set_source_identity
+                            value: "false"
+                            type: String
+                          - name: TF_VAR_harness_execution_id
+                            value: <+pipeline.executionId>
+                            type: String

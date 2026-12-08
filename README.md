@@ -1,33 +1,21 @@
-# Harness → AWS attribution demo
+# Harness → Terraform → AWS attribution demo
 
-Shows how to get the Harness user who ran a pipeline into AWS CloudTrail, using a
-sample KMS key as the thing being created and deleted.
+Two Harness pipelines create the same tagged KMS key, then schedule its deletion
+with a 30-day waiting period. Both use the same Terraform and IAM role.
 
-Two pipelines run the same Terraform against the same IAM role:
-
-| Pipeline | Session name in CloudTrail | Source identity |
+| Pipeline | STS session name | STS source identity |
 |---|---|---|
-| `01-before.yaml` | `harness-session` | (none) |
-| `02-after.yaml` | the Harness user's email | the Harness user's email |
+| `harness/pipelines/01-before.yaml` | `harness-session` | not supplied |
+| `harness/pipelines/02-after.yaml` | triggering Harness user's email | triggering Harness user's email |
 
-Each pipeline creates a tagged KMS key and then schedules it for deletion with a
-30-day waiting period. `scripts/cloudtrail-before-after.sh` prints the resulting
-`CreateKey` and `ScheduleKeyDeletion` events side by side.
+CloudTrail still records an **assumed IAM role**, not a human IAM principal.
+The attributed run adds the Harness principal to the assumed-role ARN's session
+name and `userIdentity.sessionContext.sourceIdentity`. AWS permissions do not
+change between runs.
 
-## Layout
+## 1. Bootstrap the demo role
 
-```
-terraform/bootstrap/   One-time: the demo role the pipelines assume
-terraform/demo/        What the pipelines run: provider + one sample KMS key
-harness/pipelines/     01-before.yaml and 02-after.yaml
-scripts/               CloudTrail before/after query
-```
-
-## 1. Create the demo role (once)
-
-The role can only create KMS keys tagged `Purpose=attribution-demo`, and can only
-read or schedule deletion of keys carrying that tag, with a waiting period of at
-least 30 days. It cannot touch any other key.
+Use an isolated demo account and an administrative identity to create the role:
 
 ```bash
 cd terraform/bootstrap
@@ -36,52 +24,119 @@ terraform apply \
   -var 'trusted_principal_arn=arn:aws:iam::111122223333:role/your-harness-delegate-role'
 ```
 
-`trusted_principal_arn` is whatever identity Terraform runs as inside Harness
-before it assumes a role (the delegate's role, or the role behind the AWS
-connector). That identity also needs this in its own permission policy:
+Save the `demo_role_arn` output. `trusted_principal_arn` must be the IAM role that
+the selected Harness delegate uses as its **base AWS credentials**. This demo
+uses the AWS SDK credential chain on the delegate; the Git connector does not
+supply AWS credentials.
+
+The base role also needs permission to assume the demo role:
 
 ```json
 {
   "Effect": "Allow",
-  "Action": ["sts:AssumeRole", "sts:SetSourceIdentity", "sts:TagSession"],
+  "Action": ["sts:AssumeRole", "sts:SetSourceIdentity"],
   "Resource": "<demo_role_arn output>"
 }
 ```
 
-Note the `demo_role_arn` output; both pipelines take it as a variable.
+The demo role permits tagged key creation, Terraform's metadata reads,
+`kms:PutKeyPolicy` (needed for KMS's key-policy lockout safety check), and
+deletion scheduling with a 30-day floor. Keep the safety check enabled.
 
-## 2. Import the pipelines
+This is a demo policy, not a production security boundary: `kms:TagResource`
+can label existing keys where their key policy permits it, and `kms:PutKeyPolicy`
+can change permissions on tagged keys. Do not run it against production keys.
+The pipelines use the default `Purpose=attribution-demo`; if you customize the
+bootstrap's `demo_tag_value`, also pass the matching `TF_VAR_demo_tag_value`
+to both steps of both pipelines.
 
-In `harness/pipelines/*.yaml`, replace the `<ORG_ID>`, `<PROJECT_ID>`,
-`<GIT_CONNECTOR>` and `<REPO_NAME>` placeholders, then import both files into a
-Harness project. Each has one runtime input, `demo_role_arn`.
+## 2. Import both pipelines
 
-The only difference between the two files is the `environmentVariables` block on
-the Terraform Apply step. That diff is the whole change.
+Replace these placeholders in `harness/pipelines/*.yaml`:
+
+- `<ORG_ID>` and `<PROJECT_ID>`: target Harness project.
+- `<GIT_CONNECTOR>` and `<REPO_NAME>`: repository containing this configuration.
+- `<DELEGATE_SELECTOR>`: delegate with Terraform installed and the base AWS role.
+
+Import each file into Harness. Both use `main`; publish the configuration to
+that branch before executing them. Supply `demo_role_arn` at runtime. Both
+default to `us-east-1`; set the same `region` for both runs.
+
+Both Apply and Destroy explicitly receive the role, region, principal, source
+identity toggle, and execution ID. Destroy uses Inline configuration with the
+same provisioner identifier, rather than relying on environment-variable
+inheritance. The only functional attribution differences are:
+
+```yaml
+# Before, on both steps:
+- name: TF_VAR_harness_user
+  value: harness-session
+  type: String
+- name: TF_VAR_set_source_identity
+  value: "false"
+  type: String
+
+# After, on both steps:
+- name: TF_VAR_harness_user
+  value: <+pipeline.triggeredBy.email>
+  type: String
+- name: TF_VAR_set_source_identity
+  value: "true"
+  type: String
+```
+
+### State and credentials prerequisites
+
+- Use Harness delegate **812xx or later**, with **Skip state storage disabled**.
+  Harness uploads local Terraform state and restores it using the project-wide
+  provisioner identifier. No remote backend is required for this demo.
+- Before and After have different state identifiers. Do not run overlapping
+  executions of the **same** pipeline or change its identifier during recovery.
+  If a run fails after creating a key, preserve its state and rerun that pipeline
+  with the same role and region to complete cleanup.
+- Both steps must have access to the same base AWS identity. A selector may
+  match multiple delegates, so configure their credentials consistently.
+- Use base credentials **without an existing source identity**. STS propagates
+  source identity through role chaining and does not let a later session replace
+  or clear it. `source_identity = null` means “do not supply it”, not “erase it”.
+
+For production, use a remote backend with locking. Backend authentication is
+separate from the AWS provider's `assume_role` configuration.
 
 ## 3. Run and compare
 
-1. Run **Attribution Demo – Before**.
-2. Run **Attribution Demo – After**.
-3. Wait about 5–15 minutes for CloudTrail to deliver the events, then:
+1. Manually run **Attribution Demo - Before**.
+2. Manually run **Attribution Demo - After**.
+3. Wait approximately 5–15 minutes for CloudTrail Event history, then:
 
 ```bash
 ./scripts/cloudtrail-before-after.sh attribution-demo us-east-1
 ```
 
-Expected shape of the output:
+The reader needs AWS CLI v2, `jq`, `column`, and `cloudtrail:LookupEvents`.
+Use the configured role name and region if you changed them. Verify **both**
+`CreateKey` and `ScheduleKeyDeletion` events:
 
+```text
+EVENT                SESSION_NAME           SOURCE_IDENTITY
+CreateKey            harness-session        -
+ScheduleKeyDeletion  harness-session        -
+CreateKey            demo.user@example.com  demo.user@example.com
+ScheduleKeyDeletion  demo.user@example.com  demo.user@example.com
 ```
-TIME                  EVENT                SESSION_NAME            SOURCE_IDENTITY         USER_AGENT
-2026-12-03T15:02:11Z  CreateKey            harness-session         -                       ...terraform-provider-aws...
-2026-12-03T15:02:40Z  ScheduleKeyDeletion  harness-session         -                       ...terraform-provider-aws...
-2026-12-03T15:09:03Z  CreateKey            first.last@agency.gov   first.last@agency.gov   ...terraform-provider-aws...
-2026-12-03T15:09:31Z  ScheduleKeyDeletion  first.last@agency.gov   first.last@agency.gov   ...terraform-provider-aws...
-```
 
-## How it works
+The script queries the last 24 hours by default, so it may include earlier runs.
+Check the event times and key's `HarnessExecutionId` tag to correlate executions.
+If an event has `errorCode`/`errorMessage`, it records an attempted operation,
+not successful creation or cleanup.
 
-`terraform/demo/main.tf` has the only code that matters:
+The attributed pipeline intentionally requires a manual user with an STS-valid
+email: 2–64 characters using letters, digits, or `_+=,.@-`. Invalid, empty,
+overlong, or unresolved identities fail validation rather than silently reverting
+to `harness-session`. Webhook/scheduled triggers need a separately designed
+service identity. This demo preserves the email exactly, without truncation.
+
+## How Terraform passes the identity
 
 ```hcl
 assume_role {
@@ -91,39 +146,44 @@ assume_role {
 }
 ```
 
-`harness_user` defaults to `harness-session` and `set_source_identity` defaults
-to `false`, so a pipeline that passes nothing behaves exactly as pipelines do
-today. The "after" pipeline passes:
+The default inputs reproduce `harness-session` without supplying source identity.
+`TF_VAR_*` values override those defaults in each pipeline. Session names and
+source identity are caller-supplied attribution, not proof of human identity:
+restrict who can edit/run these pipelines and who can assume the role.
 
-```yaml
-- name: TF_VAR_harness_user
-  value: <+pipeline.triggeredBy.email>
-- name: TF_VAR_set_source_identity
-  value: "true"
+## Local validation
+
+Terraform configuration requires 1.5+; the mock-provider tests require **1.7+**.
+The AWS provider is constrained to 5.x with committed dependency lock files.
+No AWS credentials or cloud writes are needed for these checks:
+
+```bash
+terraform fmt -recursive -check
+terraform -chdir=terraform/bootstrap init -backend=false
+terraform -chdir=terraform/bootstrap validate
+terraform -chdir=terraform/bootstrap test
+terraform -chdir=terraform/demo init -backend=false
+terraform -chdir=terraform/demo validate
+terraform -chdir=terraform/demo test
+ruby scripts/test-pipelines.rb
+bash -n scripts/cloudtrail-before-after.sh
 ```
 
-## Things to check on first run
+Tests check generated IAM permissions, baseline/attributed inputs, STS identity
+boundaries, KMS tags/deletion window, explicit Apply/Destroy parity, and separate
+pipeline state identifiers. They do **not** execute STS or KMS, validate a live
+Harness import, or prove CloudTrail delivery. Run both pipelines in your account
+and inspect all four events before presenting the demo.
 
-This repo was written from documentation and has not been run against a live
-Harness account or AWS account. Verify these before demoing:
-
-- **Step YAML schema.** Field names in the Terraform Apply/Destroy steps can
-  differ between Harness versions. If import fails, build one step in the UI and
-  compare its YAML.
-- **State between Apply and Destroy.** The demo has no remote backend and relies
-  on Harness keeping state for the `provisionerIdentifier`. If Destroy finds
-  nothing to delete, add an S3 backend to `terraform/demo/versions.tf`.
-- **Environment variables on Destroy.** Destroy uses `InheritFromApply`. Confirm
-  the `ScheduleKeyDeletion` event carries the same session name as `CreateKey`.
-  If it shows `harness-session`, switch Destroy to an inline configuration with
-  the same `environmentVariables` block.
-- **AWS credentials.** The steps use whatever credentials the delegate has. If
-  you authenticate through an AWS connector, set it on each Terraform step.
-- **Triggered runs.** `<+pipeline.triggeredBy.email>` may be empty for webhook
-  or scheduled executions. Run the demo manually.
+References:
+[Harness Terraform state storage](https://developer.harness.io/docs/continuous-delivery/cd-infrastructure/terraform-infra/run-a-terraform-plan-with-the-terraform-plan-step/),
+[Harness step schema](https://github.com/harness/harness-schema/blob/main/v0/pipeline/steps/cd/terraform-execution-data.yaml),
+[KMS CreateKey safety check](https://docs.aws.amazon.com/kms/latest/APIReference/API_CreateKey.html).
 
 ## Cost and cleanup
 
-Each run leaves one KMS key in `PendingDeletion` for 30 days. Keys pending
-deletion are not billed, and they are removed automatically when the window
-ends. To remove the role: `terraform destroy` in `terraform/bootstrap`.
+Each successful run leaves one key in `PendingDeletion` for 30 days. Such keys
+are not billed and are deleted automatically. A failed cleanup can leave an
+active, billable key, so confirm `PendingDeletion` before removing the demo role.
+Then run `terraform destroy` in `terraform/bootstrap` using the bootstrap
+administrator and the same original input values.
